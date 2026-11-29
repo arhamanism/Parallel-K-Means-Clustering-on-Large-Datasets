@@ -1,15 +1,18 @@
 #include "kmeans_hybrid.h"
+
 #include <mpi.h>
 #include <omp.h>
+
 #include <algorithm>
 #include <climits>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <numeric>
 #include <random>
 
 // Index of the nearest centroid to point p (squared Euclidean distance).
-// Read only so it is safe to call from many threads.
+// Read-only, so it is safe to call from many threads.
 static int nearestCentroid(const double *p, const std::vector<double> &centroids,
                            size_t k, size_t d)
 {
@@ -41,6 +44,11 @@ KMeansResult runKMeansHybrid(const std::vector<double> &full_data,
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &size);
 
+    // Communication timers
+    double comm_once = 0.0; // scatter, bcast, final allreduce, gather
+    double comm_iter = 0.0; // per-iteration Allreduce calls
+    double tc = 0.0;
+
     if (n * d > static_cast<size_t>(INT_MAX))
     {
         if (rank == 0)
@@ -48,7 +56,7 @@ KMeansResult runKMeansHybrid(const std::vector<double> &full_data,
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
 
-    // partitioning across MPI processes (uneven split)
+    // ---- Step 1: partition across MPI processes (uneven split) ----
     std::vector<int> point_counts(size), point_displs(size);
     std::vector<int> elem_counts(size), elem_displs(size);
     size_t base = n / size;
@@ -67,12 +75,14 @@ KMeansResult runKMeansHybrid(const std::vector<double> &full_data,
     const size_t local_n = static_cast<size_t>(point_counts[rank]);
     std::vector<double> local_data(local_n * d);
 
+    tc = MPI_Wtime();
     MPI_Scatterv(rank == 0 ? full_data.data() : nullptr,
                  elem_counts.data(), elem_displs.data(), MPI_DOUBLE,
                  local_data.data(), static_cast<int>(local_n * d), MPI_DOUBLE,
                  0, MPI_COMM_WORLD);
+    comm_once += MPI_Wtime() - tc;
 
-    // initialization on root (same as sequential) then bcast
+    // ---- Step 2: initialization on root (same as sequential), then bcast ----
     std::vector<double> centroids(k * d);
     if (rank == 0)
     {
@@ -88,10 +98,12 @@ KMeansResult runKMeansHybrid(const std::vector<double> &full_data,
                 centroids[cluster * d + j] = full_data[point * d + j];
         }
     }
+    tc = MPI_Wtime();
     MPI_Bcast(centroids.data(), static_cast<int>(k * d), MPI_DOUBLE, 0,
               MPI_COMM_WORLD);
+    comm_once += MPI_Wtime() - tc;
 
-    // Thread private accumulators (one block per OpenMP thread)
+    // ---- Thread-private accumulators (one block per OpenMP thread) ----
     const int T = omp_get_max_threads();
     // Pad each thread's counts to a multiple of 8 long longs (64 bytes) so
     // different threads never share a cache line.
@@ -106,13 +118,13 @@ KMeansResult runKMeansHybrid(const std::vector<double> &full_data,
     const double tol2 = tolerance * tolerance;
     int iterations = 0;
 
-    // main loop
+    // ---- Steps 3-6: main loop ----
     for (int it = 0; it < max_iterations; ++it)
     {
         std::fill(thread_sums.begin(), thread_sums.end(), 0.0);
         std::fill(thread_counts.begin(), thread_counts.end(), 0LL);
 
-// OpenMP threads assign points and accumulate privately
+// Step 3 + 4: OpenMP threads assign points and accumulate privately
 #pragma omp parallel num_threads(T)
         {
             const int t = omp_get_thread_num();
@@ -131,7 +143,7 @@ KMeansResult runKMeansHybrid(const std::vector<double> &full_data,
             }
         }
 
-        // Combining thread private results into this process's totals
+        // Combine thread-private results into this process's totals
         std::fill(local_sums.begin(), local_sums.end(), 0.0);
         std::fill(local_counts.begin(), local_counts.end(), 0LL);
         for (int t = 0; t < T; ++t)
@@ -142,15 +154,17 @@ KMeansResult runKMeansHybrid(const std::vector<double> &full_data,
                 local_counts[c] += thread_counts[static_cast<size_t>(t) * count_stride + c];
         }
 
-        // Combining across MPI processes; every rank gets same totals
+        // Step 5: combine across MPI processes; every rank gets same totals
+        tc = MPI_Wtime();
         MPI_Allreduce(local_sums.data(), global_sums.data(),
                       static_cast<int>(k * d), MPI_DOUBLE, MPI_SUM,
                       MPI_COMM_WORLD);
         MPI_Allreduce(local_counts.data(), global_counts.data(),
                       static_cast<int>(k), MPI_LONG_LONG, MPI_SUM,
                       MPI_COMM_WORLD);
+        comm_iter += MPI_Wtime() - tc;
 
-        // every rank updates centroids and decides identically
+        // Step 6: every rank updates centroids and decides identically
         double movement = 0.0;
         for (size_t c = 0; c < k; ++c)
         {
@@ -171,7 +185,7 @@ KMeansResult runKMeansHybrid(const std::vector<double> &full_data,
             break;
     }
 
-    // final assignment, inertia, gather
+    // ---- Step 7: final assignment, inertia, gather ----
     double local_inertia = 0.0;
 #pragma omp parallel for schedule(static) reduction(+ : local_inertia) num_threads(T)
     for (long long i = 0; i < static_cast<long long>(local_n); ++i)
@@ -186,19 +200,35 @@ KMeansResult runKMeansHybrid(const std::vector<double> &full_data,
         }
     }
     double inertia = 0.0;
+    tc = MPI_Wtime();
     MPI_Allreduce(&local_inertia, &inertia, 1, MPI_DOUBLE, MPI_SUM,
                   MPI_COMM_WORLD);
+    comm_once += MPI_Wtime() - tc;
 
     KMeansResult result;
     if (rank == 0)
         result.assignments.resize(n);
+    tc = MPI_Wtime();
     MPI_Gatherv(local_assign.data(), static_cast<int>(local_n), MPI_INT,
                 rank == 0 ? result.assignments.data() : nullptr,
                 point_counts.data(), point_displs.data(), MPI_INT, 0,
                 MPI_COMM_WORLD);
+    comm_once += MPI_Wtime() - tc;
 
     result.centroids = centroids;
     result.iterations = iterations;
     result.inertia = inertia;
+
+    // Report the slowest process's communication time (collective: all ranks call it)
+    double mine[2] = {comm_once, comm_iter};
+    double worst[2] = {0.0, 0.0};
+    MPI_Reduce(mine, worst, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    if (rank == 0)
+        std::cout << std::fixed << std::setprecision(4)
+                  << "Communication time, one-off (scatter/bcast/gather): "
+                  << worst[0] << " seconds\n"
+                  << "Communication time, Allreduce total over all iterations: "
+                  << worst[1] << " seconds\n";
+
     return result;
 }

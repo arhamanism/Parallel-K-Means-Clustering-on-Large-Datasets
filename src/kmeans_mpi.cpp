@@ -1,11 +1,14 @@
 #include "kmeans_mpi.h"
+
+#include <mpi.h>
+
 #include <algorithm>
 #include <climits>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <numeric>
 #include <random>
-#include <mpi.h>
 
 // Index of the nearest centroid to point p (squared Euclidean distance).
 static int nearestCentroid(const double *p, const std::vector<double> &centroids,
@@ -39,6 +42,11 @@ KMeansResult runKMeansMPI(const std::vector<double> &full_data,
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &size);
 
+    // Communication timers
+    double comm_once = 0.0; // scatter, bcast, final allreduce, gather
+    double comm_iter = 0.0; // per-iteration Allreduce calls
+    double tc = 0.0;
+
     if (n * d > static_cast<size_t>(INT_MAX))
     {
         if (rank == 0)
@@ -66,10 +74,12 @@ KMeansResult runKMeansMPI(const std::vector<double> &full_data,
     const size_t local_n = static_cast<size_t>(point_counts[rank]);
     std::vector<double> local_data(local_n * d);
 
+    tc = MPI_Wtime();
     MPI_Scatterv(rank == 0 ? full_data.data() : nullptr,
                  elem_counts.data(), elem_displs.data(), MPI_DOUBLE,
                  local_data.data(), static_cast<int>(local_n * d), MPI_DOUBLE,
                  0, MPI_COMM_WORLD);
+    comm_once += MPI_Wtime() - tc;
 
     // ---- Step 2: initialization on root (same as sequential), then bcast ----
     std::vector<double> centroids(k * d);
@@ -87,8 +97,10 @@ KMeansResult runKMeansMPI(const std::vector<double> &full_data,
                 centroids[cluster * d + j] = full_data[point * d + j];
         }
     }
+    tc = MPI_Wtime();
     MPI_Bcast(centroids.data(), static_cast<int>(k * d), MPI_DOUBLE, 0,
               MPI_COMM_WORLD);
+    comm_once += MPI_Wtime() - tc;
 
     // ---- Steps 3-6: main loop ----
     std::vector<int> local_assign(local_n);
@@ -115,12 +127,14 @@ KMeansResult runKMeansMPI(const std::vector<double> &full_data,
         }
 
         // Step 5: global reduction; every rank gets identical totals
+        tc = MPI_Wtime();
         MPI_Allreduce(local_sums.data(), global_sums.data(),
                       static_cast<int>(k * d), MPI_DOUBLE, MPI_SUM,
                       MPI_COMM_WORLD);
         MPI_Allreduce(local_counts.data(), global_counts.data(),
                       static_cast<int>(k), MPI_LONG_LONG, MPI_SUM,
                       MPI_COMM_WORLD);
+        comm_iter += MPI_Wtime() - tc;
 
         // Step 6: every rank updates centroids and decides identically
         double movement = 0.0;
@@ -157,19 +171,35 @@ KMeansResult runKMeansMPI(const std::vector<double> &full_data,
         }
     }
     double inertia = 0.0;
+    tc = MPI_Wtime();
     MPI_Allreduce(&local_inertia, &inertia, 1, MPI_DOUBLE, MPI_SUM,
                   MPI_COMM_WORLD);
+    comm_once += MPI_Wtime() - tc;
 
     KMeansResult result;
     if (rank == 0)
         result.assignments.resize(n);
+    tc = MPI_Wtime();
     MPI_Gatherv(local_assign.data(), static_cast<int>(local_n), MPI_INT,
                 rank == 0 ? result.assignments.data() : nullptr,
                 point_counts.data(), point_displs.data(), MPI_INT, 0,
                 MPI_COMM_WORLD);
+    comm_once += MPI_Wtime() - tc;
 
     result.centroids = centroids;
     result.iterations = iterations;
     result.inertia = inertia;
+
+    // Report the slowest process's communication time (collective: all ranks call it)
+    double mine[2] = {comm_once, comm_iter};
+    double worst[2] = {0.0, 0.0};
+    MPI_Reduce(mine, worst, 2, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+    if (rank == 0)
+        std::cout << std::fixed << std::setprecision(4)
+                  << "Communication time, one-off (scatter/bcast/gather): "
+                  << worst[0] << " seconds\n"
+                  << "Communication time, Allreduce total over all iterations: "
+                  << worst[1] << " seconds\n";
+
     return result;
 }
