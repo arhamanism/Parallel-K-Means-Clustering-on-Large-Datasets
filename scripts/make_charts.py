@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-# scripts/make_charts.py
 import csv, glob, os, re, statistics
 import matplotlib
 matplotlib.use("Agg")
@@ -7,7 +5,6 @@ import matplotlib.pyplot as plt
 
 os.makedirs("results/figures", exist_ok=True)
 
-# ---------- Load summary.csv (written by analyze_results.py) ----------
 rows = list(csv.DictReader(open("results/summary.csv")))
 for r in rows:
     r["units"] = int(r["units"])
@@ -23,7 +20,6 @@ hybrids = [r for r in rows if r["implementation"].startswith("Hybrid")]
 all_units = sorted({r["units"] for r in rows})
 seq_time = [r for r in rows if r["implementation"] == "Sequential"][0]["median"]
 
-# ---------- Speedup and efficiency charts ----------
 def scaling_chart(metric, ylabel, title, fname, ideal):
     plt.figure(figsize=(7, 5))
     for name, marker in (("OpenMP", "o"), ("MPI", "s")):
@@ -53,7 +49,6 @@ scaling_chart("efficiency", "Parallel efficiency (%)",
               "Parallel efficiency (N=500000, D=64, K=10)", "efficiency.png",
               lambda u: 100)
 
-# ---------- Execution time vs number of workers ----------
 plt.figure(figsize=(7, 5))
 for name, marker in (("OpenMP", "o"), ("MPI", "s")):
     xs, sel = series(name)
@@ -76,7 +71,6 @@ plt.tight_layout()
 plt.savefig("results/figures/time_vs_workers.png", dpi=200)
 plt.close()
 
-# ---------- Bar chart: median time with 4 workers ----------
 bars = [("Sequential", seq_time)]
 for r in rows:
     if r["units"] == 4:
@@ -92,7 +86,6 @@ plt.tight_layout()
 plt.savefig("results/figures/time_4_workers.png", dpi=200)
 plt.close()
 
-# ---------- Dataset-size scaling ----------
 TIME_RE = re.compile(r"K-Means execution time:\s*([\d.]+)")
 FILE_RE = re.compile(r"scale_N(\d+)_(\w+?)_run\d+\.txt")
 times = {}
@@ -101,6 +94,9 @@ for path in glob.glob("results/scale_N*_run*.txt"):
     t = TIME_RE.search(open(path).read())
     if m and t:
         times.setdefault((m.group(2), int(m.group(1))), []).append(float(t.group(1)))
+
+for key in [k for k in times if k[1] == 2000000]:
+    del times[key]
 
 labels = {"seq": "Sequential", "omp4": "OpenMP (4 threads)",
           "mpi4": "MPI (4 processes)", "hyb1x4": "Hybrid (1 x 4)"}
@@ -114,7 +110,7 @@ if sizes:
         plt.plot(ns, [med[(key, n)] for n in ns], marker="o", label=label)
     plt.xlabel("Number of points (N)")
     plt.ylabel("Median execution time (s)")
-    plt.title("Execution time vs dataset size (D=64, K=10)")
+    plt.title("Execution time vs dataset size (D=64, K=10, 100 iterations)")
     plt.grid(alpha=0.3)
     plt.legend()
     plt.tight_layout()
@@ -141,7 +137,7 @@ if sizes:
     for n in sizes:
         print(f"{n:>9}" + "".join(
             f"{med.get((k, n), float('nan')):>22.2f}" for k in labels))
-    print("\n(medians in seconds)")
+    print("\n(medians in seconds; 2,000,000-point runs excluded, see report)")
 else:
     print("No scaling results found yet (results/scale_N*_run*.txt); "
           "skipping dataset-size charts.")
